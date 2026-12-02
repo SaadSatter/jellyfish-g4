@@ -8,13 +8,14 @@ from core.player import Player
 from core.seasons import Season
 from core.snapshot import JellyfishSnapshot
 
-
 _CELL = OCEAN_SIZE / 256
 _RADIUS = ZONE_RADIUS / _CELL
+
 
 _FOOD = 2
 _BREEDING = 4
 _PREDATOR = 6
+
 
 _DEPTHS = tuple(Depth)
 _SEARCH_DEPTHS = (
@@ -26,6 +27,13 @@ _SEARCH_DEPTHS = (
 # More precision for faster currents.
 _BITS = (6, 4, 3, 3)
 _SHIFTS = (0, 6, 10, 13)
+
+# The three-byte map uses the low 12 bits for headings and the high
+# 12 bits for the feeding center.
+_COMPACT_HEADING_MASK = 0xFFF
+_COMPACT_HEADING_SECTORS = (12, 8, 6, 4)
+_COMPACT_AXIS_MASK = 0x3F
+_COMPACT_GRID = 2  # Standard cells per step.
 
 # Navigation parameters.
 _MAX_ROUTE = 200
@@ -60,7 +68,20 @@ def _write_u16(memory, offset, value):
     memory[offset + 1] = value >> 8
 
 
+def _heading_code(degrees, sectors):
+    """Return the nearest direction code in the range 1 through sectors."""
+    return round(degrees * sectors / 360) % sectors + 1
+
+
+def _current_velocity(depth, angle):
+    speed = depth.speed / _CELL
+    return speed * sin(angle), -speed * cos(angle)
+
+
 def _site_available(memory, offset):
+    if len(memory) == 3:
+        return offset == _FOOD
+
     return len(memory) >= offset + 2
 
 
@@ -71,6 +92,15 @@ def _high_site_offset(offset):
 def _read_site(memory, offset):
     if not _site_available(memory, offset):
         return None
+
+    if len(memory) == 3:
+        packed = _read_u16(memory, 1) >> 4
+        if packed == 0:
+            return None
+
+        x = (packed & _COMPACT_AXIS_MASK) - 32
+        y = (packed >> 6) - 32
+        return x * _COMPACT_GRID, y * _COMPACT_GRID
 
     if len(memory) >= 28:
         base = _high_site_offset(offset)
@@ -95,6 +125,19 @@ def _write_site(memory, offset, point):
         return
 
     x, y = point
+
+    if len(memory) == 3:
+        xb = round(x / _COMPACT_GRID) + 32
+        yb = round(y / _COMPACT_GRID) + 32
+        # zero marks unknown center
+        if not (0 <= xb <= _COMPACT_AXIS_MASK and 0 <= yb <= _COMPACT_AXIS_MASK):
+            _forget_site(memory, offset)
+            return
+
+        packed = xb | (yb << 6)
+        heading_bits = memory[1] & 0xF
+        _write_u16(memory, 1, (packed << 4) | heading_bits)
+        return
 
     # Standard compressed representation.
     xb = (128 + round(x)) % 256
@@ -122,6 +165,11 @@ def _write_site(memory, offset, point):
 
 def _forget_site(memory, offset):
     if not _site_available(memory, offset):
+        return
+
+    if len(memory) == 3:
+        memory[1] &= 0xF
+        memory[2] = 0
         return
 
     memory[offset] = 0
@@ -157,7 +205,7 @@ class Player4(Player):
         # Reserve zero for an undiscovered direction.
         sectors = (1 << bits) - 1
 
-        heading = (round(s.heading * sectors / 360) % sectors) + 1
+        heading = _heading_code(s.heading, sectors)
 
         mask = ((1 << bits) - 1) << shift
 
@@ -167,7 +215,7 @@ class Player4(Player):
 
         # Optional high-precision heading representation.
         if len(memory) >= 16:
-            precise = (round(s.heading * 65535 / 360) % 65535) + 1
+            precise = _heading_code(s.heading, 65535)
 
             _write_u16(memory, 8 + index * 2, precise)
 
@@ -192,12 +240,7 @@ class Player4(Player):
                 if precise:
                     angle = tau * (precise - 1) / 65535
 
-            speed = depth.speed / _CELL
-
-            currents[depth] = (
-                speed * sin(angle),
-                -speed * cos(angle),
-            )
+            currents[depth] = _current_velocity(depth, angle)
 
         # The current depth's velocity is directly observable.
         currents[s.depth] = (
@@ -286,6 +329,8 @@ class Player4(Player):
 
         # Stochastic rounding prevents systematic drift.
         scale = 256 if len(s.memory) >= 28 else 1
+        if len(s.memory) == 3:
+            scale = 1 / _COMPACT_GRID
 
         step_x = floor(vx * scale + self.rng.random()) / scale
 
@@ -1168,21 +1213,61 @@ class Player4(Player):
         memory = s.memory
 
         if inside:
-            if memory and s.depth != Depth.DEEP:
+            if s.depth != Depth.DEEP:
                 memory[0] = 1 + int(breeding) * 4 + int(s.depth)
 
             return Depth.DEEP
 
-        if memory and memory[0] and s.depth == Depth.DEEP:
+        if s.depth == Depth.DEEP and memory[0] != 0:
             previous_target, depth = divmod(memory[0] - 1, 4)
 
             if previous_target == int(breeding):
                 return Depth(depth)
 
-        if s.depth == Depth.DEEP or self.rng.randrange(12) == 0:
+        if s.depth == Depth.DEEP or self.rng.randrange(8) == 0:
             return self.rng.choice(_SEARCH_DEPTHS)
 
         return s.depth
+
+    # -----------------------------------------------------
+    # 2-byte strategy
+    # -----------------------------------------------------
+
+    def _two_bytes(self):
+        pass
+
+    # -----------------------------------------------------
+    # 3-byte strategy
+    # -----------------------------------------------------
+
+    def _three_bytes(self, s: JellyfishSnapshot) -> dict[Depth, tuple[float, float]]:
+        
+        """Save the observed heading and read the known currents in cells per day."""
+        
+        memory = s.memory
+        packed = _read_u16(memory, 0) # 16 bits
+        headings = packed & _COMPACT_HEADING_MASK # mask to 12 bits
+        currents = {}
+        place_value = 1
+
+        for depth, sectors in zip(_DEPTHS, _COMPACT_HEADING_SECTORS, strict=True):
+            
+            base = sectors + 1
+            headings, code = divmod(headings, base)
+            
+            if depth == s.depth:
+                observed = _heading_code(s.heading, sectors)
+                _write_u16(memory, 0, packed + (observed - code) * place_value)
+                vx, vy = s.velocity
+                currents[depth] = vx / _CELL, vy / _CELL
+            
+            elif code:
+                angle = tau * (code - 1) / sectors
+                currents[depth] = _current_velocity(depth, angle)
+            
+            place_value *= base
+
+        return currents
 
     # -----------------------------------------------------
     # Main policy
@@ -1207,7 +1292,7 @@ class Player4(Player):
             )
 
         # Very small memory: remember successful currents.
-        if len(memory) < 4:
+        if len(memory) < 3:
             breeding = (
                 s.season in (Season.FALL, Season.WINTER) and s.reproduction_capacity > 0
             )
@@ -1216,7 +1301,10 @@ class Player4(Player):
 
             return action(self._simple(s, breeding, inside))
 
-        currents = self._observe_currents(s)
+        if len(memory) == 3:
+            currents = self._three_bytes(s)
+        else:
+            currents = self._observe_currents(s)
 
         initial_target = (
             _BREEDING
